@@ -7,7 +7,6 @@ package datadogexporter // import "github.com/open-telemetry/opentelemetry-colle
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +21,7 @@ import (
 	otlpmetrics "github.com/DataDog/datadog-agent/pkg/opentelemetry-mapping-go/otlp/metrics"
 	"github.com/DataDog/datadog-agent/pkg/trace/config"
 	"github.com/DataDog/datadog-api-client-go/v2/api/datadogV2"
+	"go.opentelemetry.io/collector/config/configcompression"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -34,6 +34,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/datadog/scrub"
 	datadogconfig "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/datadog/config"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/datadog/featuregates"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/xcompression"
 )
 
 type metricsExporter struct {
@@ -48,6 +49,7 @@ type metricsExporter struct {
 	onceMetadata     *sync.Once
 	sourceProvider   source.Provider
 	metadataReporter *inframetadata.Reporter
+	gzipWriter       xcompression.Writer
 	// getPushTime returns a Unix time in nanoseconds, representing the time pushing metrics.
 	// It will be overwritten in tests.
 	getPushTime func() uint64
@@ -95,6 +97,16 @@ func newMetricsExporter(
 		return nil, err
 	}
 
+	gzipWriter, err := xcompression.NewWriterFactory().NewWriter(
+		configcompression.TypeGzip,
+		configcompression.CompressionParams{
+			Level: configcompression.DefaultCompressionLevel,
+		},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gzip writer: %w", err)
+	}
+
 	scrubber := scrub.NewScrubber()
 	exporter := &metricsExporter{
 		params:           params,
@@ -108,6 +120,7 @@ func newMetricsExporter(
 		sourceProvider:   sourceProvider,
 		getPushTime:      func() uint64 { return uint64(time.Now().UTC().UnixNano()) },
 		metadataReporter: metadataReporter,
+		gzipWriter:       gzipWriter,
 		gatewayUsage:     gatewayUsage,
 	}
 	errchan := make(chan error)
@@ -139,12 +152,8 @@ func (exp *metricsExporter) pushSketches(ctx context.Context, sl sketches.Sketch
 	// reduces egress without any behavior change. ProtobufHeaders advertises the
 	// gzip Content-Encoding.
 	var buf bytes.Buffer
-	g := gzip.NewWriter(&buf)
-	if _, err = g.Write(payload); err != nil {
+	if _, err = exp.gzipWriter.CompressBytes(&buf, payload); err != nil {
 		return fmt.Errorf("failed to compress sketches payload: %w", err)
-	}
-	if err = g.Close(); err != nil {
-		return fmt.Errorf("failed to close gzip writer for sketches payload: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx,

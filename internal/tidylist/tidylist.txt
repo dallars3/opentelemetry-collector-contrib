@@ -34,6 +34,7 @@ internal/datadog
 pkg/sampling
 pkg/datadog
 pkg/resourcetotelemetry
+pkg/xcompression
 exporter/datadogexporter
 processor/tailsamplingprocessor
 internal/gopsutilenv
@@ -63,7 +64,6 @@ exporter/awsemfexporter
 pkg/core/xidutils
 pkg/translator/jaeger
 pkg/translator/zipkin
-pkg/xcompression
 exporter/awskinesisexporter
 pkg/batchperresourceattr
 exporter/awss3exporter

@@ -8,17 +8,20 @@ package datadogexporter
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/DataDog/agent-payload/v5/gogen"
 	"github.com/DataDog/datadog-agent/comp/otelcol/otlp/testutil"
 	"github.com/DataDog/datadog-agent/pkg/opentelemetry-mapping-go/inframetadata"
 	"github.com/DataDog/datadog-agent/pkg/opentelemetry-mapping-go/otlp/attributes"
 	"github.com/DataDog/datadog-agent/pkg/opentelemetry-mapping-go/otlp/attributes/source"
 	traceconfig "github.com/DataDog/datadog-agent/pkg/trace/config"
+	"github.com/DataDog/datadog-agent/pkg/util/quantile"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
@@ -28,6 +31,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/datadogexporter/internal/metadata"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/datadogexporter/internal/metrics/sketches"
 	datadogconfig "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/datadog/config"
 )
 
@@ -38,9 +42,9 @@ import (
 // Compression contract enforced here:
 //
 //	Signal              Path                          Compression  Set by
-//	------------------  ----------------------------  -----------  -----------------------------------------------
+//	------------------  ----------------------------  -----------  -----------------------------------------------------
 //	Metrics — series    native datadog-api client     gzip         clientutil.GZipSubmitMetricsOptionalParameters
-//	Metrics — sketches  manual POST in pushSketches    gzip         clientutil.ProtobufHeaders + gzip writer
+//	Metrics — sketches  manual POST in pushSketches    gzip         clientutil.ProtobufHeaders + xcompression gzip writer
 //	Traces              embedded trace agent          gzip         gzip.NewComponent() in newTraceAgent
 //	Logs                embedded logs pipeline        gzip         compression_kind=gzip in agentcomponents
 //
@@ -219,4 +223,238 @@ func TestSignalCompressionLogs(t *testing.T) {
 			t.Fatal("timed out waiting for a logs request")
 		}
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newTestMetricsExporterWithTransport(tb testing.TB, transport http.RoundTripper) *metricsExporter {
+	tb.Helper()
+
+	server := testutil.DatadogServerMock()
+	defer server.Close()
+
+	cfg := datadogconfig.CreateDefaultConfig().(*datadogconfig.Config)
+	cfg.API.Key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cfg.API.FailOnInvalidKey = true
+	cfg.HostMetadata.Enabled = false
+	cfg.TagsConfig = datadogconfig.TagsConfig{
+		Hostname: "test-host",
+	}
+	cfg.Metrics = datadogconfig.MetricsConfig{
+		TCPAddrConfig: confignet.TCPAddrConfig{
+			Endpoint: server.URL,
+		},
+		HistConfig: datadogconfig.HistogramConfig{
+			Mode: datadogconfig.HistogramModeDistributions,
+		},
+		DeltaTTL: 3600,
+		SumConfig: datadogconfig.SumConfig{
+			CumulativeMonotonicMode: datadogconfig.CumulativeMonotonicSumModeRawValue,
+		},
+	}
+
+	var once sync.Once
+	attrsTranslator, err := attributes.NewTranslator(componenttest.NewNopTelemetrySettings())
+	require.NoError(tb, err)
+
+	exp, err := newMetricsExporter(
+		tb.Context(),
+		exportertest.NewNopSettings(metadata.Type),
+		cfg,
+		traceconfig.New(),
+		&once,
+		attrsTranslator,
+		&testutil.MockSourceProvider{Src: source.Source{Kind: source.HostnameKind, Identifier: "test-host", SourceIdentifier: source.SourceIdentifier{Primary: "test-host"}}}, //nolint:staticcheck // SA1019: dual-write during Source.Identifier migration (datadog-agent#51116)
+		nil,
+		nil,
+		attributes.NewGatewayUsage(),
+	)
+	require.NoError(tb, err)
+
+	exp.metricsAPI.Client.Cfg.HTTPClient = &http.Client{Transport: transport}
+	return exp
+}
+
+func makeSketchSeriesList(prefix string, seriesCount, seed int) sketches.SketchSeriesList {
+	qcfg := quantile.Default()
+	sl := make(sketches.SketchSeriesList, seriesCount)
+	for i := range seriesCount {
+		s := &quantile.Sketch{}
+		for j := range 25 {
+			s.Insert(qcfg, float64(seed*100+i*10+j))
+		}
+		sl[i] = sketches.SketchSeries{
+			Name: fmt.Sprintf("%s.metric.%d", prefix, i),
+			Tags: []string{
+				"env:test",
+				"service:datadogexporter",
+				fmt.Sprintf("series:%d", i),
+				fmt.Sprintf("batch:%s", prefix),
+			},
+			Host:     "test-host",
+			Interval: 10,
+			Points: []sketches.SketchPoint{
+				{
+					Ts:     1704067200 + int64(seed*100+i),
+					Sketch: s,
+				},
+			},
+		}
+	}
+	return sl
+}
+
+func TestPushSketchesCompressionReuse(t *testing.T) {
+	type capturedSketchReq struct {
+		contentEncoding string
+		contentType     string
+		contentLength   int64
+		body            []byte
+	}
+
+	var mu sync.Mutex
+	var captured []capturedSketchReq
+
+	exp := newTestMetricsExporterWithTransport(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		captured = append(captured, capturedSketchReq{
+			contentEncoding: req.Header.Get("Content-Encoding"),
+			contentType:     req.Header.Get("Content-Type"),
+			contentLength:   req.ContentLength,
+			body:            body,
+		})
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Header:     http.Header{},
+			Body:       http.NoBody,
+		}, nil
+	}))
+
+	verifySketchReq := func(t *testing.T, got capturedSketchReq, rawExpected []byte, expectedPayload *gogen.SketchPayload) {
+		t.Helper()
+		assert.Equal(t, "gzip", got.contentEncoding)
+		assert.Equal(t, "application/x-protobuf", got.contentType)
+		assert.Equal(t, int64(len(got.body)), got.contentLength)
+		assert.Less(t, len(got.body), len(rawExpected), "expected compressed sketch payload to be smaller than raw protobuf")
+
+		zr, err := gzip.NewReader(bytes.NewReader(got.body))
+		require.NoError(t, err)
+		decompressed, err := io.ReadAll(zr)
+		require.NoError(t, err)
+		require.NoError(t, zr.Close())
+		assert.Equal(t, rawExpected, decompressed)
+
+		var actualPayload gogen.SketchPayload
+		require.NoError(t, actualPayload.Unmarshal(decompressed))
+		assert.Equal(t, *expectedPayload, actualPayload)
+	}
+
+	t.Run("sequential", func(t *testing.T) {
+		const iterations = 5
+		for i := range iterations {
+			mu.Lock()
+			captured = captured[:0]
+			mu.Unlock()
+
+			sl := makeSketchSeriesList(fmt.Sprintf("seq_%d", i), 12, i+1)
+			raw, err := sl.Marshal()
+			require.NoError(t, err)
+			var expected gogen.SketchPayload
+			require.NoError(t, expected.Unmarshal(raw))
+
+			require.NoError(t, exp.pushSketches(t.Context(), sl))
+
+			mu.Lock()
+			require.Len(t, captured, 1)
+			got := captured[0]
+			mu.Unlock()
+
+			verifySketchReq(t, got, raw, &expected)
+		}
+	})
+
+	t.Run("concurrent", func(t *testing.T) {
+		mu.Lock()
+		captured = captured[:0]
+		mu.Unlock()
+
+		const (
+			workers    = 8
+			iterations = 10
+		)
+
+		type expectedEntry struct {
+			raw     []byte
+			payload *gogen.SketchPayload
+		}
+		expectedByFirstMetric := make(map[string]expectedEntry, workers*iterations)
+		batches := make([][]sketches.SketchSeriesList, workers)
+
+		for w := range workers {
+			batches[w] = make([]sketches.SketchSeriesList, iterations)
+			for iter := range iterations {
+				prefix := fmt.Sprintf("worker_%d_iter_%d", w, iter)
+				sl := makeSketchSeriesList(prefix, 10, w*100+iter+1)
+				raw, err := sl.Marshal()
+				require.NoError(t, err)
+				var pb gogen.SketchPayload
+				require.NoError(t, pb.Unmarshal(raw))
+
+				batches[w][iter] = sl
+				expectedByFirstMetric[sl[0].Name] = expectedEntry{
+					raw:     raw,
+					payload: &pb,
+				}
+			}
+		}
+
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Go(func() {
+				for iter := range iterations {
+					assert.NoError(t, exp.pushSketches(t.Context(), batches[w][iter]))
+				}
+			})
+		}
+		wg.Wait()
+
+		mu.Lock()
+		reqs := make([]capturedSketchReq, len(captured))
+		copy(reqs, captured)
+		mu.Unlock()
+
+		require.Len(t, reqs, workers*iterations)
+
+		seen := make(map[string]struct{}, len(expectedByFirstMetric))
+		for _, got := range reqs {
+			zr, err := gzip.NewReader(bytes.NewReader(got.body))
+			require.NoError(t, err)
+			decompressed, err := io.ReadAll(zr)
+			require.NoError(t, err)
+			require.NoError(t, zr.Close())
+
+			var pb gogen.SketchPayload
+			require.NoError(t, pb.Unmarshal(decompressed))
+			require.NotEmpty(t, pb.Sketches)
+
+			key := pb.Sketches[0].Metric
+			expEntry, ok := expectedByFirstMetric[key]
+			require.Truef(t, ok, "unexpected sketch metric key %q", key)
+			_, dup := seen[key]
+			require.Falsef(t, dup, "duplicate sketch metric key %q", key)
+			seen[key] = struct{}{}
+
+			verifySketchReq(t, got, expEntry.raw, expEntry.payload)
+		}
+		assert.Len(t, seen, len(expectedByFirstMetric))
+	})
 }
