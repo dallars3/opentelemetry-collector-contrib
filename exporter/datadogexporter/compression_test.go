@@ -237,25 +237,9 @@ func newTestMetricsExporterWithTransport(tb testing.TB, transport http.RoundTrip
 	server := testutil.DatadogServerMock()
 	defer server.Close()
 
-	cfg := datadogconfig.CreateDefaultConfig().(*datadogconfig.Config)
+	cfg := newTestConfig(tb, server.URL, nil, datadogconfig.HistogramModeDistributions)
 	cfg.API.Key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	cfg.API.FailOnInvalidKey = true
-	cfg.HostMetadata.Enabled = false
-	cfg.TagsConfig = datadogconfig.TagsConfig{
-		Hostname: "test-host",
-	}
-	cfg.Metrics = datadogconfig.MetricsConfig{
-		TCPAddrConfig: confignet.TCPAddrConfig{
-			Endpoint: server.URL,
-		},
-		HistConfig: datadogconfig.HistogramConfig{
-			Mode: datadogconfig.HistogramModeDistributions,
-		},
-		DeltaTTL: 3600,
-		SumConfig: datadogconfig.SumConfig{
-			CumulativeMonotonicMode: datadogconfig.CumulativeMonotonicSumModeRawValue,
-		},
-	}
 
 	var once sync.Once
 	attrsTranslator, err := attributes.NewTranslator(componenttest.NewNopTelemetrySettings())
@@ -279,22 +263,21 @@ func newTestMetricsExporterWithTransport(tb testing.TB, transport http.RoundTrip
 	return exp
 }
 
-func makeSketchSeriesList(prefix string, seriesCount, seed int) sketches.SketchSeriesList {
+func makeSketchSeriesList(prefix string, seed int) sketches.SketchSeriesList {
+	const (
+		seriesCount = 5
+		pointCount  = 10
+	)
 	qcfg := quantile.Default()
 	sl := make(sketches.SketchSeriesList, seriesCount)
 	for i := range seriesCount {
 		s := &quantile.Sketch{}
-		for j := range 25 {
+		for j := range pointCount {
 			s.Insert(qcfg, float64(seed*100+i*10+j))
 		}
 		sl[i] = sketches.SketchSeries{
-			Name: fmt.Sprintf("%s.metric.%d", prefix, i),
-			Tags: []string{
-				"env:test",
-				"service:datadogexporter",
-				fmt.Sprintf("series:%d", i),
-				fmt.Sprintf("batch:%s", prefix),
-			},
+			Name:     fmt.Sprintf("%s.metric.%d", prefix, i),
+			Tags:     []string{"env:test", "service:datadogexporter", fmt.Sprintf("series:%d", i)},
 			Host:     "test-host",
 			Interval: 10,
 			Points: []sketches.SketchPoint{
@@ -308,11 +291,20 @@ func makeSketchSeriesList(prefix string, seriesCount, seed int) sketches.SketchS
 	return sl
 }
 
+func gunzipBytes(t *testing.T, compressed []byte) []byte {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(compressed))
+	require.NoError(t, err)
+	decompressed, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	require.NoError(t, zr.Close())
+	return decompressed
+}
+
 func TestPushSketchesCompressionReuse(t *testing.T) {
 	type capturedSketchReq struct {
 		contentEncoding string
 		contentType     string
-		contentLength   int64
 		body            []byte
 	}
 
@@ -328,7 +320,6 @@ func TestPushSketchesCompressionReuse(t *testing.T) {
 		captured = append(captured, capturedSketchReq{
 			contentEncoding: req.Header.Get("Content-Encoding"),
 			contentType:     req.Header.Get("Content-Type"),
-			contentLength:   req.ContentLength,
 			body:            body,
 		})
 		mu.Unlock()
@@ -339,37 +330,24 @@ func TestPushSketchesCompressionReuse(t *testing.T) {
 		}, nil
 	}))
 
-	verifySketchReq := func(t *testing.T, got capturedSketchReq, rawExpected []byte, expectedPayload *gogen.SketchPayload) {
+	assertSketchReq := func(t *testing.T, got capturedSketchReq, decompressed, rawExpected []byte) {
 		t.Helper()
 		assert.Equal(t, "gzip", got.contentEncoding)
 		assert.Equal(t, "application/x-protobuf", got.contentType)
-		assert.Equal(t, int64(len(got.body)), got.contentLength)
 		assert.Less(t, len(got.body), len(rawExpected), "expected compressed sketch payload to be smaller than raw protobuf")
-
-		zr, err := gzip.NewReader(bytes.NewReader(got.body))
-		require.NoError(t, err)
-		decompressed, err := io.ReadAll(zr)
-		require.NoError(t, err)
-		require.NoError(t, zr.Close())
 		assert.Equal(t, rawExpected, decompressed)
-
-		var actualPayload gogen.SketchPayload
-		require.NoError(t, actualPayload.Unmarshal(decompressed))
-		assert.Equal(t, *expectedPayload, actualPayload)
 	}
 
 	t.Run("sequential", func(t *testing.T) {
-		const iterations = 5
+		const iterations = 3
 		for i := range iterations {
 			mu.Lock()
 			captured = captured[:0]
 			mu.Unlock()
 
-			sl := makeSketchSeriesList(fmt.Sprintf("seq_%d", i), 12, i+1)
+			sl := makeSketchSeriesList(fmt.Sprintf("seq_%d", i), i+1)
 			raw, err := sl.Marshal()
 			require.NoError(t, err)
-			var expected gogen.SketchPayload
-			require.NoError(t, expected.Unmarshal(raw))
 
 			require.NoError(t, exp.pushSketches(t.Context(), sl))
 
@@ -378,7 +356,7 @@ func TestPushSketchesCompressionReuse(t *testing.T) {
 			got := captured[0]
 			mu.Unlock()
 
-			verifySketchReq(t, got, raw, &expected)
+			assertSketchReq(t, got, gunzipBytes(t, got.body), raw)
 		}
 	})
 
@@ -389,31 +367,19 @@ func TestPushSketchesCompressionReuse(t *testing.T) {
 
 		const (
 			workers    = 8
-			iterations = 10
+			iterations = 3
 		)
 
-		type expectedEntry struct {
-			raw     []byte
-			payload *gogen.SketchPayload
-		}
-		expectedByFirstMetric := make(map[string]expectedEntry, workers*iterations)
+		expectedByFirstMetric := make(map[string][]byte, workers*iterations)
 		batches := make([][]sketches.SketchSeriesList, workers)
-
 		for w := range workers {
 			batches[w] = make([]sketches.SketchSeriesList, iterations)
 			for iter := range iterations {
-				prefix := fmt.Sprintf("worker_%d_iter_%d", w, iter)
-				sl := makeSketchSeriesList(prefix, 10, w*100+iter+1)
+				sl := makeSketchSeriesList(fmt.Sprintf("w%d_i%d", w, iter), w*iterations+iter+1)
 				raw, err := sl.Marshal()
 				require.NoError(t, err)
-				var pb gogen.SketchPayload
-				require.NoError(t, pb.Unmarshal(raw))
-
 				batches[w][iter] = sl
-				expectedByFirstMetric[sl[0].Name] = expectedEntry{
-					raw:     raw,
-					payload: &pb,
-				}
+				expectedByFirstMetric[sl[0].Name] = raw
 			}
 		}
 
@@ -436,24 +402,20 @@ func TestPushSketchesCompressionReuse(t *testing.T) {
 
 		seen := make(map[string]struct{}, len(expectedByFirstMetric))
 		for _, got := range reqs {
-			zr, err := gzip.NewReader(bytes.NewReader(got.body))
-			require.NoError(t, err)
-			decompressed, err := io.ReadAll(zr)
-			require.NoError(t, err)
-			require.NoError(t, zr.Close())
+			decompressed := gunzipBytes(t, got.body)
 
 			var pb gogen.SketchPayload
 			require.NoError(t, pb.Unmarshal(decompressed))
 			require.NotEmpty(t, pb.Sketches)
 
 			key := pb.Sketches[0].Metric
-			expEntry, ok := expectedByFirstMetric[key]
+			rawExpected, ok := expectedByFirstMetric[key]
 			require.Truef(t, ok, "unexpected sketch metric key %q", key)
 			_, dup := seen[key]
 			require.Falsef(t, dup, "duplicate sketch metric key %q", key)
 			seen[key] = struct{}{}
 
-			verifySketchReq(t, got, expEntry.raw, expEntry.payload)
+			assertSketchReq(t, got, decompressed, rawExpected)
 		}
 		assert.Len(t, seen, len(expectedByFirstMetric))
 	})

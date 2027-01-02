@@ -815,8 +815,8 @@ func createTestMetrics(additionalAttributes map[string]string) pmetric.Metrics {
 	return md
 }
 
-func newTestConfig(t *testing.T, endpoint string, hostTags []string, histogramMode datadogconfig.HistogramMode) *datadogconfig.Config {
-	t.Helper()
+func newTestConfig(tb testing.TB, endpoint string, hostTags []string, histogramMode datadogconfig.HistogramMode) *datadogconfig.Config {
+	tb.Helper()
 	cfg := datadogconfig.CreateDefaultConfig().(*datadogconfig.Config)
 	cfg.HostMetadata = datadogconfig.HostMetadataConfig{
 		Tags: hostTags,
